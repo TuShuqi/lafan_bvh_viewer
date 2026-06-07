@@ -1,3 +1,2 @@
-numpy>=1.21.0
-moderngl>=5.8.0
-pygame>=2.1.0
+mujoco>=3.0
+numpy>=1.23
