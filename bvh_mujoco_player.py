@@ -35,6 +35,9 @@ class BvhNode:
     channels: list[str] = field(default_factory=list)
     children: list["BvhNode"] = field(default_factory=list)
     is_end_site: bool = False
+    position_reference: np.ndarray = field(
+        default_factory=lambda: np.zeros(3, dtype=float)
+    )
 
 
 @dataclass
@@ -78,6 +81,7 @@ class BvhParser:
                 f"({frame_count} frames x {channel_count} channels), got {len(values)}"
             )
         frames = np.asarray(values, dtype=float).reshape(frame_count, channel_count)
+        infer_position_references(root, self.nodes, frames)
         return BvhMotion(root=root, nodes=self.nodes, frames=frames, frame_time=frame_time)
 
     def _parse_joint(self, is_root: bool = False) -> BvhNode:
@@ -135,6 +139,42 @@ def load_bvh(path: Path) -> BvhMotion:
     return BvhParser(path.read_text(encoding="utf-8", errors="replace")).parse()
 
 
+def infer_position_references(
+    root: BvhNode,
+    nodes: list[BvhNode],
+    frames: np.ndarray,
+) -> None:
+    """Detect exporters that store a joint's OFFSET in its position channels.
+
+    Standard BVH position channels are additive. Some exporters instead repeat a
+    non-root joint's static OFFSET in every frame. Treat those repeated values as
+    the channel reference so OFFSET is not applied twice.
+    """
+    cursor = 0
+    for node in nodes:
+        position_channels = [
+            (index, channel)
+            for index, channel in enumerate(node.channels)
+            if channel.endswith("position")
+        ]
+        if node is not root and position_channels and len(frames):
+            columns = [cursor + index for index, _ in position_channels]
+            samples = frames[:, columns]
+            offsets = np.array(
+                [node.offset["XYZ".index(channel[0])] for _, channel in position_channels],
+                dtype=float,
+            )
+            offset_error = float(np.sqrt(np.mean((samples - offsets) ** 2)))
+            zero_error = float(np.sqrt(np.mean(samples**2)))
+
+            # Requiring a 100x improvement makes the inference conservative while
+            # comfortably detecting quantized OFFSET copies such as MotionCode.
+            if offset_error <= max(1e-6, zero_error * 0.01):
+                for offset, (_, channel) in zip(offsets, position_channels):
+                    node.position_reference["XYZ".index(channel[0])] = offset
+        cursor += len(node.channels)
+
+
 def convert_vec(v: np.ndarray, scale: float, y_up: bool) -> np.ndarray:
     v = np.asarray(v, dtype=float) * scale
     return Y_UP_TO_Z_UP @ v if y_up else v
@@ -155,7 +195,7 @@ def local_translation(node: BvhNode, values: dict[str, float], scale: float, y_u
             values.get("Zposition", 0.0),
         ],
         dtype=float,
-    )
+    ) - node.position_reference
     return convert_vec(translation, scale, y_up)
 
 def axis_rotation(axis: str, degrees: float) -> np.ndarray:
@@ -385,7 +425,10 @@ def write_frame_qpos(
                     model, mujoco.mjtObj.mjOBJ_JOINT, f"{node.xml_name}_{channel}"
                 )
                 if slide_id >= 0:
-                    data.qpos[model.jnt_qposadr[slide_id]] = node_values[channel] * scale
+                    axis_index = "XYZ".index(channel[0])
+                    data.qpos[model.jnt_qposadr[slide_id]] = (
+                        node_values[channel] - node.position_reference[axis_index]
+                    ) * scale
 
         joint_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, node.xml_name)
         if joint_id < 0:
